@@ -214,6 +214,7 @@ static const char INDEX_HTML[] PROGMEM = R"IDX7f1f(
   <!-- CONFIG -->
   <div class="card">
     <form id="cfgForm" method="POST" action="/save" enctype="application/x-www-form-urlencoded">
+      <p class="muted">Serial %SERIAL% · %BOARD% · ADS1015</p>
       <label>Device name</label>
       <input name="devName" value="%DEVNAME%">
 
@@ -233,10 +234,14 @@ static const char INDEX_HTML[] PROGMEM = R"IDX7f1f(
       <div class="row2" style="margin-top:8px">
         <label><input type="checkbox" id="remoteEnabled" name="remoteEnabled" %REMOTECHK%> Enable remote commands</label>
         <label><input type="checkbox" id="cloud" name="cloud" %CLOUDCHK%> Enable cloud telemetry push</label>
-        <label><input type="checkbox" id="uploadOnStop" name="uploadOnStop" %UPLOADSTOPCHK%> Auto-upload all parts on Stop</label>
+        <label><input type="checkbox" id="uploadOnStop" name="uploadOnStop" %UPLOADSTOPCHK%> Auto-upload on Stop (legacy)</label>
         <label><input type="checkbox" id="commissioning" name="commissioning" %COMMISSIONCHK%> Keep AP commissioning mode</label>
       </div>
 
+      <label><input type="checkbox" name="continuous" %LIVECHK%> Continuous recording (AM1 v3)</label>
+      <p class="muted">Start with the measurement controls. Recording resumes after a restart until you press Stop. With cloud enabled, completed two-minute parts upload in the background. Local-only recordings stay on SD.</p>
+      <label>Keep acknowledged files on SD (days, 0 keeps all)</label>
+      <input type="number" min="0" max="3650" step="1" name="retentionDays" value="%RETAINDAYS%">
       <label style="margin-top:10px">Cloud push period (s)</label>
       <input id="period" name="period" type="number" min="2" step="1" value="%PERIOD%">
 
@@ -1475,10 +1480,12 @@ static const char MEASUREMENT_RUNNING_HTML[] PROGMEM = R"LOCK0f42(
 </style>
 </head><body><div class="wrap">
   <div class="card">
-    <h1>Measurement Running</h1>
+    <h1>%CAPTURESTATUS%</h1>
     <p>The full AP portal is temporarily locked to protect measurement reliability. This page keeps local stop control available without loading the heavier browser, log, config, or OTA tools.</p>
 
     <div class="grid">
+      <div class="stat"><span class="label">Recording format</span><div class="value">%CAPTUREMODE%</div></div>
+      <div class="stat"><span class="label">Waiting for upload</span><div class="value">%QUEUED%</div></div>
       <div class="stat"><span class="label">Session</span><div class="value"><code>%MEASID%</code></div></div>
       <div class="stat"><span class="label">Current file</span><div class="value"><code>%MEASFILE%</code></div></div>
       <div class="stat"><span class="label">Frames</span><div class="value">%MEASFRAMES%</div></div>

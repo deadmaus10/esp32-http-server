@@ -42,11 +42,20 @@ void test_remote_maintenance_requires_complete_standby();
 void test_remote_maintenance_validates_firmware_path_and_digest();
 void test_remote_maintenance_bounds_download_size();
 
+void test_am1_v3_signed_adc_and_validity();
+void test_am1_v3_header_run_and_clock();
+void test_am1_v3_rotates_without_stopping();
+void test_am1_v3_retention_and_leds();
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
 
   UNITY_BEGIN();
+  RUN_TEST(test_am1_v3_signed_adc_and_validity);
+  RUN_TEST(test_am1_v3_header_run_and_clock);
+  RUN_TEST(test_am1_v3_rotates_without_stopping);
+  RUN_TEST(test_am1_v3_retention_and_leds);
   RUN_TEST(test_remote_maintenance_requires_complete_standby);
   RUN_TEST(test_remote_maintenance_validates_firmware_path_and_digest);
   RUN_TEST(test_remote_maintenance_bounds_download_size);

@@ -1,4 +1,6 @@
 #include <Arduino.h>
+#include <atomic>
+#include "continuous_logic.h"
 #include <SPI.h>
 #include <Ethernet.h>
 #include <FS.h>
@@ -272,9 +274,24 @@ static adsGain_t codeToGain(uint8_t c){
 }
 
 // ---- ADS reliability telemetry ----
-static uint32_t g_adsFailCount   = 0;
-static String   g_adsLastErr     = "none";
-static uint32_t g_adsLastErrMs   = 0;
+static std::atomic<uint32_t> g_adsFailCount{0}, g_adsLastErrMs{0};
+static char g_adsLastErr[96] = "none";
+static portMUX_TYPE adsErrorMux = portMUX_INITIALIZER_UNLOCKED;
+
+static void setAdsError(const char* message) {
+  portENTER_CRITICAL(&adsErrorMux);
+  strlcpy(g_adsLastErr, message, sizeof(g_adsLastErr));
+  portEXIT_CRITICAL(&adsErrorMux);
+  g_adsLastErrMs = millis();
+}
+
+static String adsErrorText() {
+  char message[sizeof(g_adsLastErr)];
+  portENTER_CRITICAL(&adsErrorMux);
+  memcpy(message, g_adsLastErr, sizeof(message));
+  portEXIT_CRITICAL(&adsErrorMux);
+  return String(message);
+}
 static uint32_t g_adsLastReinitMs= 0;
 
 // ---- CSV export scratch buffers (off-stack) ----
@@ -299,8 +316,16 @@ static const float OC_SET = 22.0f;  // overcurrent set
 static const float OC_CLR = 21.5f;  // overcurrent clear
 
 // Status LEDs
+static constexpr char FIRMWARE_BUILD[] = __DATE__ " " __TIME__;
+#if ALBASQUEEZE_S1
+static constexpr char BOARD_REVISION[] = "S1";
+static const int   LED_RUN_PIN = 32;
+static const int   LED_NET_PIN = 33;
+#else
+static constexpr char BOARD_REVISION[] = "RevB";
 static const int   LED_RUN_PIN   = 25; // Blue  (shared with ADS1)
 static const int   LED_NET_PIN   = 26; // White (shared with INT)
+#endif
 static const int   LED_ERROR_PIN = 14; // Red
 static const int   LED_MEAS_PIN  = 13; // Yellow
 
@@ -388,6 +413,9 @@ struct AppCfg {
   bool cloudEnabled = false;
   uint32_t cloudPeriodS = 30;
   bool uploadOnStop = true;
+  bool continuous = false;
+  bool resume = false;
+  uint16_t retentionDays = 0;
   String tlsFp = "";
 } cfg;
 
@@ -517,7 +545,7 @@ static RuntimeBreadcrumb g_prevBreadcrumb = {};
 static bool g_havePrevBreadcrumb = false;
 
 // Measurement session
-static bool     g_measActive   = false;
+static std::atomic<bool> g_measActive{false};
 static String   g_measId       = "";         // e.g. "2025-09-19_14-05-33"
 static String   g_measDir      = "";         // e.g. "/meas/sess_YYYY..."
 static String   g_measFile     = "";         // current file path within session dir
@@ -599,7 +627,10 @@ static uint32_t g_pairPeriodUs = 0;             // ~2200 us @ 920+920
 static volatile uint32_t g_frameCount   = 0;             // number of MeasFrame written
 static uint64_t g_measBytes    = 0;             // total bytes on disk
 
+#include "continuous_writer.h"
+
 static size_t measurementBufferedFrameCount() {
+  if (cfg.continuous) return liveFrames ? uxQueueMessagesWaiting(liveFrames) : 0;
   portENTER_CRITICAL(&g_batchMux);
   size_t total = g_batchCounts[0] + g_batchCounts[1];
   portEXIT_CRITICAL(&g_batchMux);
@@ -813,8 +844,6 @@ static bool adsSingleReadRaw_timed(uint8_t ch, adsGain_t gain, int rateSps, int1
   // Start conversion
   if (!adsWriteReg(0x01, cfg)) {
     if (g_adsMutex) xSemaphoreGive(g_adsMutex);
-    g_adsLastErr   = "adc write cfg failed";
-    g_adsLastErrMs = millis();
     return false;
   }
 
@@ -832,8 +861,6 @@ static bool adsSingleReadRaw_timed(uint8_t ch, adsGain_t gain, int rateSps, int1
   do {
     if (!adsReadRegRaw(0x01, c)) {
       if (g_adsMutex) xSemaphoreGive(g_adsMutex);
-      g_adsLastErr   = "adc read cfg failed";
-      g_adsLastErrMs = millis();
       return false;
     }
     if ((uint32_t)(micros() - osWaitStartUs) > osWaitTimeoutUs) {
@@ -848,15 +875,13 @@ static bool adsSingleReadRaw_timed(uint8_t ch, adsGain_t gain, int rateSps, int1
   noteRuntimeStage("ads_read");
   if (!adsReadRegRaw(0x00, u)) {
     if (g_adsMutex) xSemaphoreGive(g_adsMutex);
-    g_adsLastErr   = "adc read conv failed";
-    g_adsLastErrMs = millis();
     return false;
   }
 
   if (g_adsMutex) xSemaphoreGive(g_adsMutex);
 
   // ADS1015: 12-bit result left-justified in 16 bits -> shift right by 4
-  raw = (int16_t)(u >> 4);
+  raw = live::signedAdc(u);
   return true;
 }
 
@@ -872,12 +897,14 @@ static void updateAlarmGPIO();
 
 static void meas_task_bin(void*){
   // Start timing
-  g_startUs   = monotonicMicros();
+  if (!cfg.continuous) g_startUs = monotonicMicros();
   g_nextDueUs = g_startUs;  // not used in fast path, kept for reference
   g_hzLastMs  = millis();
   g_hzLastCount = 0;
 
+  uint32_t samplesTaken = 0;
   while (g_measActive) {
+    uint8_t converted = 0, range = 0;
     int16_t raw[NUM_SENSORS] = {0,0,0,0};
     float mv[NUM_SENSORS]  = {0,0,0,0};
     float ma[NUM_SENSORS]  = {0,0,0,0};
@@ -895,21 +922,25 @@ static void meas_task_bin(void*){
       }
 
       bool ok = adsSingleReadRaw_timed(ch, g_gainCh[ch], g_rateCh[ch], raw[ch]);
-      if (!ok) {
-        raw[ch] = 0;
-      }
+      if (ok) converted |= 1U << ch;
+      else raw[ch] = 0;
       const float lsb = adsLSB_mV(g_gainCh[ch]);
       mv[ch] = raw[ch] * lsb;
       ma[ch] = (g_shuntCh[ch] > 0.1f) ? (mv[ch] / g_shuntCh[ch]) : 0.0f;
       float p  = ((ma[ch] - 4.0f) / 16.0f) * 100.0f;
       if (p < 0) p = 0; if (p > 100) p = 100;
       pct[ch] = p;
+      if (ok && live::outOfRange(raw[ch], ma[ch])) range |= 1U << ch;
 
       g_lastMv[ch]  = mv[ch];
       g_lastmA[ch]  = ma[ch];
       g_lastPct[ch] = pct[ch];
     }
 
+    portENTER_CRITICAL(&liveMux);
+    sampleValidMask = converted;
+    memcpy(sampleRaw, raw, sizeof(sampleRaw));
+    portEXIT_CRITICAL(&liveMux);
     const uint32_t nowMs = millis();
 
     // Ensure inactive channels never hold stale alarm states from prior sessions
@@ -955,11 +986,11 @@ static void meas_task_bin(void*){
     };
 
     for (uint8_t ch = 0; ch < NUM_SENSORS; ++ch) {
-      if (!g_adsActive[ch]) continue;
+      if (!(converted & (1U << ch))) continue;
       evalSmoothedDebounced(ch, ma[ch]);
     }
 
-    uint32_t total = g_frameCount + measurementBufferedFrameCount();
+    uint32_t total = ++samplesTaken;
     if (nowMs - g_hzLastMs >= 500) {
       uint32_t delta = total - g_hzLastCount;
       g_pairHz = (delta * 1000.0f) / (nowMs - g_hzLastMs);
@@ -970,6 +1001,17 @@ static void meas_task_bin(void*){
     // Append frame to RAM batch and flush on size (your existing code)
     uint64_t nowUs = monotonicMicros();
     uint64_t elapsedUs = nowUs - g_startUs;
+    if (cfg.continuous) {
+      // A disconnected I2C bus can fail immediately on every channel.
+      // Rate-limit invalid-only frames and give the bus a chance to recover.
+      if (!converted) delay(10);
+      auto record = live::makeRecord(elapsedUs, raw, converted, range);
+      if (xQueueSend(liveFrames, &record, 0) != pdTRUE) {
+        ++queueStalls;
+        while (liveWriting && !liveFailed && xQueueSend(liveFrames, &record, pdMS_TO_TICKS(20)) != pdTRUE) {}
+      }
+      continue;
+    }
     const uint64_t kMaxUsForTicks = (uint64_t)UINT32_MAX * 10ULL;
     uint32_t t10 = (elapsedUs >= kMaxUsForTicks)
                      ? UINT32_MAX
@@ -985,6 +1027,7 @@ static void meas_task_bin(void*){
 
   // task exits
   g_measTask = nullptr;
+  liveSampling = false;
   vTaskDelete(nullptr);
 }
 
@@ -1399,6 +1442,7 @@ static size_t flushMeasurementFrames(const MeasFrame* frames, size_t count, size
     }
     storageRecordSuccess();
 
+    lastWriteMs = millis();
     g_measBytes += bytes;
     g_frameCount += framesToWrite;
     pos = end;
@@ -1647,11 +1691,13 @@ static void updateAlarmGPIO(){
 }
 
 static void ledApplyLevel(LedState& led, bool on){
+#if !ALBASQUEEZE_S1
   if (&led == &g_ledNet) {
     // NET LED is driven by W5500 INT line; never override it from ESP32
     return;
   }
 
+#endif
   if (led.level == on) return;
   digitalWrite(led.pin, on ? HIGH : LOW);
   led.level = on;
@@ -1684,15 +1730,24 @@ static void statusLedsInit(){
   pinMode(LED_ERROR_PIN, OUTPUT); digitalWrite(LED_ERROR_PIN, LOW);
   pinMode(LED_MEAS_PIN, OUTPUT);  digitalWrite(LED_MEAS_PIN,  LOW);
 
-  // NET / INT: input only, W5500 controls it (LED via INT pulses)
-  pinMode(LED_NET_PIN, INPUT);   // or INPUT_PULLUP if your hardware needs it
+#if ALBASQUEEZE_S1
+  pinMode(25, INPUT);  // ADS1015 ALERT
+  pinMode(26, INPUT);  // W5500 INT
+  pinMode(LED_NET_PIN, OUTPUT);
+  digitalWrite(LED_NET_PIN, LOW);
+#else
+  pinMode(LED_NET_PIN, INPUT);
+#endif
 }
 
 static void ledSelfTest(){
   const uint16_t onMs  = 180;
   const uint16_t gapMs = 80;
-  // NET LED (INT pin) intentionally NOT included here
-  LedState* leds[] = { &g_ledRun, &g_ledError, &g_ledMeas };
+  LedState* leds[] = { &g_ledRun, &g_ledError, &g_ledMeas,
+#if ALBASQUEEZE_S1
+    &g_ledNet,
+#endif
+  };
 
   for (auto* l : leds) {
     ledApplyLevel(*l, true);
@@ -1712,10 +1767,14 @@ static void updateStatusLeds(){
 
   ledSetMode(g_ledRun, LED_HEARTBEAT);
 
-  // NET LED now purely reflects W5500 INT hardware line.
-  // No ledSetMode(...) for g_ledNet here.
-
-  if (g_alarmActive) {
+#if ALBASQUEEZE_S1
+  const bool netOk = live::networkLed(g_linkOk && g_internetOk, now, g_lastCloudOkMs, cfg.cloudPeriodS);
+  ledSetMode(g_ledNet, netOk ? LED_ON : LED_OFF);
+  ledTick(g_ledNet, now);
+#endif
+  if (storageIsFaulted() || liveFailed) {
+    ledSetMode(g_ledError, LED_BLINK_FAST);
+  } else if (g_alarmActive) {
     ledSetMode(g_ledError, LED_ON);
   } else if (!adsReady || g_adsFailCount > 0) {
     ledSetMode(g_ledError, LED_DOUBLE_BLINK);
@@ -1723,10 +1782,14 @@ static void updateStatusLeds(){
     ledSetMode(g_ledError, LED_OFF);
   }
 
-  ledSetMode(g_ledMeas, g_measActive ? LED_ON : LED_OFF);
+  bool checkWrites = cfg.continuous;
+#if ALBASQUEEZE_S1
+  checkWrites = true;
+#endif
+  ledSetMode(g_ledMeas, !g_measActive ? LED_OFF :
+    (!checkWrites || recordingConfirmed() ? LED_ON : LED_BLINK_SLOW));
 
   ledTick(g_ledRun,   now);
-  // ledTick(g_ledNet,   now);  // <- removed, INT drives this now
   ledTick(g_ledError, now);
   ledTick(g_ledMeas,  now);
 }
@@ -1777,8 +1840,7 @@ void handleCloudDiag() {
 
 static void adsNoteError(const String& msg, int code) {
   g_adsFailCount++;
-  g_adsLastErr   = msg + " (code " + String(code) + ")";
-  g_adsLastErrMs = millis();
+  setAdsError((msg + " (code " + String(code) + ")").c_str());
 }
 
 static int i2cPing(uint8_t addr) {
@@ -1837,6 +1899,7 @@ static void adsConfigSave(){
   uint8_t activeMask = 0;
   for (uint8_t ch = 0; ch < NUM_SENSORS; ++ch) { if (g_adsActive[ch]) activeMask |= (1u<<ch); }
   adsPrefs.putUChar("act", activeMask);
+  adsPrefs.putUInt("calVer", calibrationVersion);
 
   // per-channel
   for (uint8_t ch = 0; ch < NUM_SENSORS; ++ch) {
@@ -1881,6 +1944,7 @@ static void adsConfigLoad(){
   }
 
   // ---- Only read keys that exist to avoid NOT_FOUND logs ----
+  calibrationVersion = adsPrefs.getUInt("calVer", 1);
   uint8_t activeMask = adsPrefs.getUChar("act", 0x0F);
   for (uint8_t ch=0; ch<NUM_SENSORS; ++ch) g_adsActive[ch] = (activeMask & (1u<<ch)) != 0;
 
@@ -2007,7 +2071,8 @@ static inline void prepareSdSpi() {
 }
 
 static inline void prepareEthernetSpi() {
-  digitalWrite(SD_CS, HIGH);
+  // The SD worker may currently own CS. SPIClass serializes transactions.
+  if (!liveWriting) digitalWrite(SD_CS, HIGH);
 }
 
 static void appendRamLogLine(const String& line) {
@@ -2250,7 +2315,7 @@ static IPAddress ethDnsIpSafe() {
 
 // Ping ADS @0x48, auto-reinit I²C + ADS if it stops ACKing
 static void adsWatchdog() {
-  if (g_measActive) return;   // don't poke ADC mid-session
+  if (g_measActive || liveSampling) return;   // don't poke ADC mid-session
   static uint32_t lastCheck = 0;
   if (millis() - lastCheck < 1500) return;   // ~1.5 s cadence
   lastCheck = millis();
@@ -2262,8 +2327,7 @@ static void adsWatchdog() {
       adsInit();              // runs begin() + sets adsReady
       adsApplyHW();           // reapplies gain/rate
       if (adsReady) {
-        g_adsLastErr   = "recovered";
-        g_adsLastErrMs = millis();
+        setAdsError("recovered");
       }
     }
     return;
@@ -2365,6 +2429,9 @@ void loadCfg() {
   // Cloud
   cfg.cloudEnabled = prefs.getBool   ("cloudEn",   cfg.cloudEnabled);
   cfg.cloudPeriodS = prefs.getUInt   ("cloudPer",  cfg.cloudPeriodS);
+  cfg.continuous = prefs.getBool("liveV3", false);
+  cfg.resume = prefs.getBool("resumeV3", false);
+  cfg.retentionDays = prefs.getUShort("retainDays", 0);
   cfg.uploadOnStop = prefs.getBool   ("uplOnStop", cfg.uploadOnStop);
   cfg.tlsFp        = prefs.getString ("tlsfp",     cfg.tlsFp);
   prefs.end();
@@ -2397,6 +2464,8 @@ void saveCfg() {
   // Cloud
   prefs.putBool  ("cloudEn",   cfg.cloudEnabled);
   prefs.putUInt  ("cloudPer",  cfg.cloudPeriodS);
+  prefs.putBool("liveV3", cfg.continuous);
+  prefs.putUShort("retainDays", cfg.retentionDays);
   prefs.putBool  ("uplOnStop", cfg.uploadOnStop);
   prefs.putString("tlsfp",     cfg.tlsFp);
   prefs.end();
@@ -2862,7 +2931,7 @@ static void logLine(const String& msg) {
   Serial.println(msg);
   String line = isoNow() + " " + msg;
   appendRamLogLine(line);
-  if (!storageCanUseSd()) return;
+  if (!storageCanUseSd() || (cfg.continuous && xTaskGetCurrentTaskHandle() == g_measTask)) return;
   noteRuntimeStage("log_sd");
   ensureLogsDir();
   if (!storageCanUseSd()) return;
@@ -2900,7 +2969,12 @@ bool ethernetDHCP() {
       ScopedSpiBusLock lock;
       if (!lock) break;
       prepareEthernetSpi();
-      if (Ethernet.begin(ethMac)) { ok=true; break; }
+      // Bound the initial wait when continuous acquisition should resume.
+      // Arduino Ethernet otherwise waits up to 60 s without a DHCP server.
+      if (cfg.continuous ? Ethernet.begin(ethMac, 3000, 1000) : Ethernet.begin(ethMac)) {
+        ok=true;
+        break;
+      }
     }
     if (ethLinkStatusSafe() == LinkOFF) break;
     delay(250);
@@ -2990,6 +3064,14 @@ static void dhcpMaintainTick() {
   uint32_t now = millis();
   if (now - g_lastDhcpMaintainMs < measurementDeferredIntervalMs(10000UL)) return;
   g_lastDhcpMaintainMs = now;
+  // maintain() alone cannot renew a lease the instrument never obtained.
+  if (cfg.continuous && g_linkOk && ethLocalIpSafe() == IPAddress(0,0,0,0)) {
+    if (ethernetDHCP()) {
+      refreshInternetState(true);
+      g_forceNtpSync = true;
+    }
+    return;
+  }
 
   int rc = 0;
   {
@@ -2998,10 +3080,10 @@ static void dhcpMaintainTick() {
     prepareEthernetSpi();
     rc = Ethernet.maintain();
   }
-  if (rc == 1 || rc == 3) {
+  if (rc == 2 || rc == 4) {
     logLine(String("[ETH] DHCP renewed IP=") + ethLocalIpSafe().toString());
     g_dnsOk = (ethDnsIpSafe() != IPAddress(0,0,0,0));
-  } else if (rc == 2 || rc == 4) {
+  } else if (rc == 1 || rc == 3) {
     logLine(String("[ETH] DHCP renew/rebind failed rc=") + String(rc));
   }
 }
@@ -3030,7 +3112,7 @@ static bool tryNtpNow() {
 }
 
 static void ntpSyncTick() {
-  if (measurementNetworkDeferralActive()) return;
+  if (measurementNetworkDeferralActive() && !cfg.continuous) return;
   uint32_t now = millis();
   if (!g_linkOk || !g_internetOk) return;
   if (g_forceNtpSync || (now - g_lastNtpAttemptMs >= g_ntpRetryMs)) {
@@ -3043,6 +3125,7 @@ void linkWatchdog() {
   EthernetLinkStatus lk = ethLinkStatusSafe();
   if (lk != lastLink) {
     lastLink = lk;
+    if (lk != LinkON) g_lastCloudOkMs = 0;
     logLine(String("[ETH] Link ") + (lk==LinkON?"UP":(lk==LinkOFF?"DOWN":"UNKNOWN")));
     if (lk==LinkON) {
       g_internetCheckBackoffMs = measurementDeferredIntervalMs(INTERNET_CHECK_INTERVAL_MS);
@@ -3128,7 +3211,7 @@ String urlDecodePath(const String& in) {
 
 // ---- ROUTES: Config & Status ----
 static bool portalMeasurementLockActive() {
-  return cfg.commissioningMode && (g_measActive || g_portalMeasurementLockHold);
+  return cfg.commissioningMode && (g_measActive || liveWriting || g_portalMeasurementLockHold);
 }
 
 static void sendPortalMeasurementLockedJson() {
@@ -3155,6 +3238,9 @@ static bool rejectPortalDuringMeasurementText() {
 
 static void handleMeasurementLockRoot() {
   String page(FPSTR(MEASUREMENT_RUNNING_HTML));
+  page.replace("%CAPTURESTATUS%", g_measActive ? (recordingConfirmed() ? "Recording to SD" : "Waiting for SD write") : "Measurement stopped");
+  page.replace("%CAPTUREMODE%", cfg.continuous ? "Continuous · AM1 v3" : "Session · AM1 v2");
+  page.replace("%QUEUED%", cfg.continuous ? String(queuedParts.load()) : String("—"));
   page.replace("%MEASACTIVE%", g_measActive ? "true" : "false");
   page.replace("%MEASID%", htmlEscape(g_measId.length() ? g_measId : String("(unknown)")));
   page.replace("%MEASFILE%", htmlEscape(g_measFile.length() ? g_measFile : String("(none)")));
@@ -3185,6 +3271,10 @@ void handleRoot(){
   page.replace("%AUTHTOKEN%", cfg.localAuthToken);
   page.replace("%REMOTECHK%", cfg.remoteEnabled ? "checked" : "");
   page.replace("%CLOUDCHK%",       cfg.cloudEnabled ? "checked" : "");
+  page.replace("%SERIAL%", deviceSerial);
+  page.replace("%BOARD%", BOARD_REVISION);
+  page.replace("%LIVECHK%", cfg.continuous ? "checked" : "");
+  page.replace("%RETAINDAYS%", String(cfg.retentionDays));
   page.replace("%UPLOADSTOPCHK%",  cfg.uploadOnStop ? "checked" : "");
   page.replace("%COMMISSIONCHK%", cfg.commissioningMode ? "checked" : "");
   page.replace("%PERIOD%",         String(cfg.cloudPeriodS));
@@ -3206,7 +3296,17 @@ void handleRoot(){
   server.sendHeader("Cache-Control","no-store, no-cache, must-revalidate");
   server.send(200, "text/html", page);
 }
+static void restoreLiveQueue();
 void handleSave(){
+  if (liveWriting || g_measActive || g_measTask || g_measAutoRestartPending ||
+      g_measAutoRestartWaitingUpload || hasPendingSessionUpload()) {
+    server.send(409, "application/json", "{\"ok\":false,\"err\":\"busy\"}");
+    return;
+  }
+  if (server.hasArg("retentionDays")) {
+    cfg.retentionDays = constrain(server.arg("retentionDays").toInt(), 0, 3650);
+    cfg.continuous = server.hasArg("continuous");
+  }
   if (server.hasArg("devName")) cfg.devName = server.arg("devName");
   // serverUrl is fixed by the production build; ignore submitted overrides.
   if (server.hasArg("apiKey")) cfg.apiKey = server.arg("apiKey");
@@ -3237,9 +3337,31 @@ void handleSave(){
   }
   if (server.hasArg("tlsfp")) cfg.tlsFp = server.arg("tlsfp");
   saveCfg();
+  restoreLiveQueue();
   server.send(200,"application/json","{\"ok\":true}");
 }
 void handleReboot(){ server.send(200,"text/plain","Rebooting…"); delay(200); rememberPlannedRestart("[LOCAL] portal reboot"); ESP.restart(); }
+
+static String captureStatusFields() {
+  const uint32_t last = lastWriteMs.load();
+  const uint32_t now = millis();
+  String fields;
+  fields.reserve(425);
+  fields += "\"device_serial\":\"" + String(deviceSerial) + "\",";
+  fields += "\"hardware_revision\":\"" + String(BOARD_REVISION) + "\",";
+  fields += "\"adc_model\":\"ADS1015\",";
+  fields += "\"calibration_version\":" + String(calibrationVersion) + ",";
+  fields += "\"am1_version\":" + String(cfg.continuous ? 3 : 2) + ",";
+  fields += "\"continuous_mode\":" + String(cfg.continuous ? "true" : "false") + ",";
+  fields += "\"recording_confirmed\":" + String(recordingConfirmed() ? "true" : "false") + ",";
+  fields += "\"queued_parts\":" + String(queuedParts.load()) + ",";
+  fields += "\"damaged_parts\":" + String(damagedParts) + ",";
+  fields += "\"queue_stalls\":" + String(queueStalls.load()) + ",";
+  fields += "\"upload_failures\":" + String(uploadFailures) + ",";
+  fields += "\"last_upload_age_ms\":" + (lastUploadMs ? String(now - lastUploadMs) : String("null")) + ",";
+  fields += "\"last_write_age_ms\":" + (last ? String(now - last) : String("null")) + ",";
+  return fields;
+}
 
 void handleStatus() {
   bool link = g_linkOk;
@@ -3255,6 +3377,7 @@ void handleStatus() {
   uint32_t loopAgeMs = g_loopLastMs ? (millis() - g_loopLastMs) : 0;
 
   String j = "{";
+  j += captureStatusFields();
   j += "\"ethUp\":" + String((lastLink != Unknown) ? "true" : "false") + ",";
   j += "\"link\":"  + String(link ? "true" : "false") + ",";
   j += "\"link_ok\":" + String(link ? "true" : "false") + ",";
@@ -3361,7 +3484,7 @@ void handleStatus() {
   // ---- ADS reliability + alarms ----
   j += ",\"adsReady\":"      + String(adsReady ? "true":"false");
   j += ",\"adsFail\":"       + String((unsigned)g_adsFailCount);
-  j += ",\"adsLastErr\":\""  + jsonEscape(g_adsLastErr) + "\"";
+  j += ",\"adsLastErr\":\""  + jsonEscape(adsErrorText()) + "\"";
   j += ",\"adsLastErrAgo\":" + String(g_adsLastErrMs ? (millis()-g_adsLastErrMs) : 0);
   j += ",\"alarms\":[";
   bool anyAlarm = false;
@@ -3961,7 +4084,8 @@ void handleAdsConf(){
   g_adsRateSps = g_rateCh[0];
   g_shuntOhms  = g_shuntCh[0];
 
-  // ----- persist to NVS (atomic) -----
+  if (touchedElec || touchedUnits || touchedActive) ++calibrationVersion;
+  // ----- persist to NVS -----
   adsConfigSave();
 
   // ----- optionally touch hardware if present -----
@@ -4348,8 +4472,16 @@ static String jsonSnapshot(bool withReadings=true){
     if (g_alarmCh[ch] != ALARM_NORMAL) anyAlarm = true;
   }
 
-  bool includeReadings = withReadings && adsReady;
+  bool includeReadings = withReadings && (adsReady || (cfg.continuous && g_measActive));
   bool useCachedReadings = includeReadings && g_measActive;
+  int16_t cachedRaw[NUM_SENSORS]{};
+  uint8_t cachedValid = 0;
+  if (useCachedReadings) {
+    portENTER_CRITICAL(&liveMux);
+    memcpy(cachedRaw, sampleRaw, sizeof(cachedRaw));
+    cachedValid = sampleValidMask;
+    portEXIT_CRITICAL(&liveMux);
+  }
   String mode = adsReady ? ((activeCount == NUM_SENSORS) ? "all" : ((activeCount > 1) ? "multi" : (activeCount == 1 ? "single" : "none"))) : "none";
   uint32_t freeHeap = runtimeFreeHeap();
   uint32_t minFreeHeap = runtimeMinFreeHeap();
@@ -4358,6 +4490,7 @@ static String jsonSnapshot(bool withReadings=true){
   uint32_t loopAgeMs = g_loopLastMs ? (millis() - g_loopLastMs) : 0;
 
   j += "{";
+  j += captureStatusFields();
   j += "\"dev\":\""+jsonEscape(cfg.devName)+"\",";
   j += "\"device_id\":\""+jsonEscape(cfg.deviceId)+"\",";
   j += "\"ip\":\""+ethLocalIpSafe().toString()+"\",";
@@ -4474,29 +4607,34 @@ static String jsonSnapshot(bool withReadings=true){
       bool rawValid = false;
       if (g_adsActive[ch]) {
         if (useCachedReadings) {
-          mv = g_lastMv[ch];
-          ma = g_lastmA[ch];
-          pct = g_lastPct[ch];
+          raw = cachedRaw[ch];
+          rawValid = (cachedValid & (1U << ch)) != 0;
         } else {
-          adsReadCh(ch, raw, mv, ma, pct);
-          rawValid = true;
+          rawValid = adsSingleReadRaw_timed(ch, g_gainCh[ch], g_rateCh[ch], raw);
         }
+        mv = raw * adsLSB_mV(g_gainCh[ch]);
+        ma = g_shuntCh[ch] > 0.1f ? mv / g_shuntCh[ch] : 0;
+        pct = clampf((ma - 4.0f) * 6.25f, 0, 100);
       }
+      const bool validSignal = rawValid && !live::outOfRange(raw, ma);
       float mm = mapToMM(ch, pct);
       if (ch) j += ",";
       j += "{\"ch\":" + String(ch) + ",\"active\":" + String(g_adsActive[ch] ? "true" : "false") + ",";
+      j += "\"conversion_ok\":" + String(rawValid ? "true" : "false") + ",";
+      j += "\"valid\":" + String(validSignal ? "true" : "false") + ",";
       if (rawValid) j += "\"raw\":" + String(raw) + ",";
       else j += "\"raw\":null,";
       j += "\"mv\":" + String(mv,3) + ",";
       j += "\"ma\":" + String(ma,3) + ",";
       j += "\"pct\":" + String(pct,1) + ",";
-      j += "\"mm\":" + String(mm,2) + "}";
+      j += "\"mm\":" + (validSignal || !cfg.continuous ? String(mm,2) : String("null")) + "}";
     }
   }
   j += "]";
   j += "},"; // ads
 
   j += "\"meas\":{";
+  j += "\"frame_hz\":" + String(g_pairHz, 2) + ",";
   j += "\"active\":" + String(g_measActive ? "true" : "false") + ",";
   j += "\"id\":\"" + jsonEscape(g_measId) + "\",";
   j += "\"file\":\"" + jsonEscape(g_measFile) + "\",";
@@ -4699,6 +4837,7 @@ static bool httpsGetText(const String& urlIn, const String& bearer,
 
 static String cloudUploadNameForPath(const String& filePath) {
   String leaf = baseName(filePath);
+  if (filePath.startsWith("/queue_")) return relativePart(leaf);
   if (filePath.startsWith("/diagnostics/")) return "diagnostics/boot_" + String(g_bootCount) + "/" + leaf;
   if (leaf.length() == 0) leaf = "upload.bin";
 
@@ -4761,12 +4900,15 @@ static bool httpsUploadFile(const String& urlIn, const String& bearer, const Str
     hdr += "Content-Length: " + String(len) + "\r\n";
     hdr += "Connection: close\r\n\r\n";
 
-    _tls.print(hdr);
-
+    if (_tls.print(hdr) != hdr.length()) { f.close(); _tls.stop(); outErr="header_write"; return false; }
     uint8_t buf[1024];
-    while (f.available()) {
-      int n = f.read(buf, sizeof(buf));
-      if (n>0) _tls.write(buf, n);
+    uint32_t sent = 0, started = millis();
+    while (sent < len) {
+      size_t n = f.read(buf, min(size_t(len - sent), sizeof(buf)));
+      if (!n || n > sizeof(buf) || _tls.write(buf, n) != n || millis() - started > 90000) {
+        f.close(); _tls.stop(); outErr="upload_short_or_timeout"; return false;
+      }
+      sent += n;
       yield();
     }
     f.close();
@@ -4774,11 +4916,18 @@ static bool httpsUploadFile(const String& urlIn, const String& bearer, const Str
     String loc;
     if (!readStatusAndHeaders(_tls, outCode, loc)) { outErr="no status"; _tls.stop(); return false; }
 
-    for (;;) {
-      int b = _tls.read();
-      if (b < 0) break;
-    }
+    readBody(_tls, outResp, 1500, 1024);
     _tls.stop();
+    if (filePath.startsWith("/queue_")) {
+      String stored;
+      int key = outResp.indexOf("\"bytes\":");
+      if (outCode != 201 || key < 0 || outResp.substring(key + 8).toInt() != len ||
+          !jsonGetStringField(outResp, "stored", stored) || stored != uploadName) {
+        outErr = "missing_upload_receipt";
+        return false;
+      }
+      return true;
+    }
 
     if (isRedirect(outCode)) {
       if (loc.length()==0) { outErr="redirect w/o Location"; return false; }
@@ -4829,11 +4978,13 @@ static bool uploadCloudFilePath(const String& ingestUrl, const String& filePath)
   noteNetResult(ok, err);
   g_lastHttpCode = code; g_lastCloudErr = err; g_lastPushIso = isoNow();
   g_cloudOk = ok;
-  if (ok) g_lastCloudOkMs = millis();
+  if (ok) lastUploadMs = g_lastCloudOkMs = millis();
   logLine(String("[CLOUD] UPLOAD ")+ baseName(filePath) + " → " + (ok?"OK ":"FAIL ")
           + "code="+String(code) + (err.length()?(" err="+err):""));
   return ok;
 }
+
+#include "continuous_queue.h"
 
 static bool uploadLastSessionLegacyFullScan(const String& ingestUrl,
                                             uint16_t& attempted,
@@ -5142,6 +5293,10 @@ static bool remoteActionAllowed(const String& action, String& reason) {
   reason = "";
   uint32_t now = millis();
   if (action == "reboot") {
+    if (cfg.continuous && (g_measActive || liveWriting)) {
+      reason = "stop_before_reboot";
+      return false;
+    }
     if (now - g_lastRemoteRebootMs < REMOTE_REBOOT_COOLDOWN_MS) {
       reason = "cooldown";
       return false;
@@ -5213,7 +5368,7 @@ static bool executeRemoteCommand(const RemoteCommand& cmd, String& result) {
         scheduleDeferredReboot("[MEAS] remote stop: upload complete, reboot scheduled");
         result = "stopped_uploaded";
       }
-      else if (hasPendingSessionUpload()) result = "stopped_upload_pending";
+      else if ((cfg.continuous && queuedParts.load()) || hasPendingSessionUpload()) result = "stopped_upload_pending";
       else result = "stopped";
       return true;
     }
@@ -5370,6 +5525,10 @@ static bool startMeasurementCore(int rateOverride, String& outErr) {
     return true;
   }
 
+  if (g_measTask || liveWriting || (cfg.continuous && (g_measAutoRestartPending || hasPendingSessionUpload()))) {
+    outErr = "previous_session_busy";
+    return false;
+  }
   if (validSps(rateOverride)) {
     for (uint8_t ch=0; ch<NUM_SENSORS; ++ch) g_rateCh[ch] = rateOverride;
     g_adsRateSps = rateOverride;
@@ -5403,6 +5562,31 @@ static bool startMeasurementCore(int rateOverride, String& outErr) {
     }
   }
 
+  if (!usedChannels) { outErr = "no_active_channels"; return false; }
+  g_pairHz = 0;
+  sampleValidMask = 0;
+  lastWriteMs = 0;
+  if (cfg.continuous) {
+    g_measDir = g_measFile = g_measId = "";
+    g_measFileIndex = UINT32_MAX;
+    if (!startLiveWriter(outErr)) return false;
+    if (!saveResumeIntent(true)) {
+      g_measActive = false;
+      outErr = "resume_marker_failure";
+      return false;
+    }
+    liveSampling = true;
+    if (xTaskCreatePinnedToCore(meas_task_bin, "meas_bin", 6144, nullptr, 2, &g_measTask, 0) != pdPASS) {
+      liveSampling = false;
+      g_measActive = false;
+      saveResumeIntent(false);
+      outErr = "task_create_fail";
+      return false;
+    }
+    logLine("[AM1] continuous acquisition started");
+    return true;
+  }
+  if (liveFrames) { vQueueDelete(liveFrames); liveFrames = nullptr; }
   g_measId     = isoNowFileSafe();
   g_measDir    = "/meas/sess_" + g_measId;
   g_measFile   = "";
@@ -5451,6 +5635,19 @@ static bool stopMeasurementCore(bool doUpload, bool persistAutoCyclePending,
   outErr = "";
   outUploaded = false;
   outFile = g_measFile;
+
+  if (cfg.continuous) {
+    if (cfg.resume && !saveResumeIntent(false)) { outErr = "resume_marker_failure"; return false; }
+    if (!g_measActive && !liveWriting) { outErr = "already"; return true; }
+    g_measActive = false;
+    uint32_t start = millis();
+    while ((g_measTask || liveWriting) && millis() - start < 8000UL) delay(10);
+    if (liveWriting || g_measTask || liveFailed) { outErr = "writer_drain_failure"; return false; }
+    refreshLiveStatus();
+    outFile = g_measFile;
+    logLine(cfg.cloudEnabled ? "[AM1] stopped, closed parts queued for upload" : "[AM1] stopped, files kept on SD");
+    return true;
+  }
 
   if (!g_measActive) {
     if (doUpload && cfg.cloudEnabled && cfg.uploadOnStop && hasPendingSessionUpload()) {
@@ -5509,6 +5706,7 @@ static bool stopMeasurementCore(bool doUpload, bool persistAutoCyclePending,
 }
 
 static void measurementAutoCycleTick() {
+  if (cfg.continuous) return;
   uint32_t now = millis();
 
   if (g_measActive && !g_measAutoRestartPending) {
@@ -5699,6 +5897,7 @@ void handleMeasDebug(){
 
 void handleMeasStatus(){
   String j = "{";
+  j += captureStatusFields();
   j += "\"active\":" + String(g_measActive?"true":"false") + ",";
   j += "\"id\":\"" + g_measId + "\",\"file\":\"" + g_measFile + "\",";
   j += "\"frames\":" + String((unsigned)g_frameCount) + ",";
@@ -5768,44 +5967,25 @@ void handleExportCsv(){
   File f = SD.open(path, FILE_READ);
   if (!f) { server.send(404,"text/plain","Not found"); return; }
 
-  // --- read header ---
-  struct __attribute__((packed)) BaseHeader {
-    char     magic[4]; uint16_t ver, reserved;
-    uint32_t start_epoch, time_scale_us;
-  } base{};
-  struct __attribute__((packed)) MeasHeaderV1 {
-    BaseHeader base; uint16_t sps0, sps1; uint8_t gain0_code, gain1_code;
-    float    sh0, sh1, fs0, fs1, off0, off1;
-  };
-  struct __attribute__((packed)) MeasHeaderV2 {
-    BaseHeader base; uint16_t sps[NUM_SENSORS]; uint8_t gain_code[NUM_SENSORS];
-    float    sh[NUM_SENSORS], fs[NUM_SENSORS], off[NUM_SENSORS];
-  };
-
-  if (f.read((uint8_t*)&base, sizeof(base)) != sizeof(base) || memcmp(base.magic,"AM01",4)!=0) {
-    f.close(); server.send(400,"text/plain","Bad header"); return;
+  am1::HeaderV3 h{};
+  am1::Layout layout{};
+  const size_t nHeader = f.read(reinterpret_cast<uint8_t*>(&h), sizeof(h));
+  if (!am1::inspectLayout(reinterpret_cast<uint8_t*>(&h), nHeader, layout) ||
+      !f.seek(layout.headerSize) || (f.size() - layout.headerSize) % layout.frameSize) {
+    f.close(); server.send(400,"text/plain","Invalid AM1 header or partial frame"); return;
   }
-
-  uint16_t ver = base.ver;
-  uint8_t channels = (ver <= 1) ? 2 : NUM_SENSORS;
-  uint16_t sps[NUM_SENSORS] = {0};
-  uint8_t  gainCode[NUM_SENSORS] = {0};
-  float    sh[NUM_SENSORS] = {0};
-  float    fs[NUM_SENSORS] = {0};
-  float    off[NUM_SENSORS]= {0};
-
-  f.seek(0);
-  if (ver <= 1) {
-    MeasHeaderV1 h{};
-    if (f.read((uint8_t*)&h, sizeof(h)) != sizeof(h)) { f.close(); server.send(400,"text/plain","Bad header"); return; }
-    sps[0]=h.sps0; sps[1]=h.sps1;
-    gainCode[0]=h.gain0_code; gainCode[1]=h.gain1_code;
-    sh[0]=h.sh0; sh[1]=h.sh1; fs[0]=h.fs0; fs[1]=h.fs1; off[0]=h.off0; off[1]=h.off1;
-  } else {
-    MeasHeaderV2 h{};
-    if (f.read((uint8_t*)&h, sizeof(h)) != sizeof(h)) { f.close(); server.send(400,"text/plain","Bad header"); return; }
-    for (uint8_t ch=0; ch<NUM_SENSORS; ++ch) { sps[ch]=h.sps[ch]; gainCode[ch]=h.gain_code[ch]; sh[ch]=h.sh[ch]; fs[ch]=h.fs[ch]; off[ch]=h.off[ch]; }
+  const uint16_t ver = layout.version;
+  const uint8_t channels = layout.channels;
+  if (ver == 1) {
+    am1::HeaderV1 old{};
+    memcpy(&old, &h, sizeof(old));
+    h.capture.gain_code[0] = old.gain0_code; h.capture.gain_code[1] = old.gain1_code;
+    h.capture.sh[0] = old.sh0; h.capture.sh[1] = old.sh1;
+    h.capture.fs[0] = old.fs0; h.capture.fs[1] = old.fs1;
+    h.capture.off[0] = old.off0; h.capture.off[1] = old.off1;
   }
+  const bool ads1115 = ver == 1 || (ver == 3 && h.adc == 2);
+  const size_t frameSize = layout.frameSize;
 
   // Decide columns
   String cols = server.hasArg("cols") ? server.arg("cols") : "full";
@@ -5825,14 +6005,13 @@ void handleExportCsv(){
   for (uint8_t ch=0; ch<channels; ++ch) head += ",raw" + String(ch);
   if (wantMV)   for (uint8_t ch=0; ch<channels; ++ch) head += ",mV" + String(ch);
   if (wantFULL) for (uint8_t ch=0; ch<channels; ++ch) head += ",mA" + String(ch) + ",mm" + String(ch);
+  if (ver == 3) head += ",converted_mask,range_mask";
   head += "\n";
   server.sendContent(head);
 
   float lsb[NUM_SENSORS];
-  for (uint8_t ch=0; ch<NUM_SENSORS; ++ch) lsb[ch] = adsLSB_mV(codeToGain(gainCode[ch]));
-
-  struct __attribute__((packed)) FrameV1 { uint32_t t_10us; int16_t raw0, raw1; };
-  size_t frameSize = (ver <= 1) ? sizeof(FrameV1) : sizeof(MeasFrame);
+  for (uint8_t ch=0; ch<channels; ++ch)
+    lsb[ch] = adsLSB_mV(codeToGain(h.capture.gain_code[ch])) / (ads1115 ? 16.0f : 1.0f);
 
    // stream frames using global scratch buffers (avoids large stack use)
   size_t csvFill = 0;
@@ -5853,33 +6032,30 @@ void handleExportCsv(){
 
   while (!aborted) {
     if (!client.connected()) { aborted = true; break; }
-    int n = f.read(g_csvFrameBuf, frameSize * CSV_EXPORT_FRAME_CHUNK);
+    int n = f.read(g_csvFrameBuf, (sizeof(g_csvFrameBuf) / frameSize) * frameSize);
     if (n <= 0) break;
     int frames = n / (int)frameSize;
     for (int i=0;i<frames;i++){
       if (!client.connected()) { aborted = true; break; }
       const uint8_t* basePtr = g_csvFrameBuf + (i * frameSize);
-      uint32_t t10 = 0; int16_t rawVals[NUM_SENSORS] = {0};
-      if (ver <= 1) {
-        const FrameV1 *fr = reinterpret_cast<const FrameV1*>(basePtr);
-        t10 = fr->t_10us; rawVals[0]=fr->raw0; rawVals[1]=fr->raw1;
-      } else {
-        const MeasFrame *fr = reinterpret_cast<const MeasFrame*>(basePtr);
-        t10 = fr->t_10us; for (uint8_t ch=0; ch<NUM_SENSORS; ++ch) rawVals[ch] = fr->raw[ch];
-      }
-      float t = (t10 * (base.time_scale_us / 1e6f)); // seconds
+      am1::FrameV3 fr{};
+      memcpy(&fr, basePtr, frameSize);
+      if (ver != 3) fr.converted = 0x0F;
+      const uint8_t enabled = ver == 3 ? h.enabled : 0x0F;
+      const uint8_t valid = fr.converted & enabled;
+      const double t = fr.sample.t_10us * (layout.timeScaleUs / 1e6);
 
       size_t len = 0;
       int wrote = snprintf(g_csvRowBuf, sizeof(g_csvRowBuf), "%.6f", (double)t);
       if (wrote < 0) wrote = 0; len = (size_t)wrote; if (len >= sizeof(g_csvRowBuf)) len = sizeof(g_csvRowBuf)-1;
 
       for (uint8_t ch=0; ch<channels && len < sizeof(g_csvRowBuf)-1; ++ch){
-        wrote = snprintf(g_csvRowBuf + len, sizeof(g_csvRowBuf) - len, ",%d", (int)rawVals[ch]);
+        wrote = snprintf(g_csvRowBuf + len, sizeof(g_csvRowBuf) - len, ",%d", (int)fr.sample.raw[ch]);
         if (wrote < 0) wrote = 0; len += (size_t)wrote; if (len >= sizeof(g_csvRowBuf)) len = sizeof(g_csvRowBuf)-1;
       }
 
       float mv[NUM_SENSORS];
-      for (uint8_t ch=0; ch<channels; ++ch) mv[ch] = rawVals[ch] * lsb[ch];
+      for (uint8_t ch=0; ch<channels; ++ch) mv[ch] = (valid & (1U << ch)) ? fr.sample.raw[ch] * lsb[ch] : NAN;
 
       if (wantMV && len < sizeof(g_csvRowBuf) - 1){
         for (uint8_t ch=0; ch<channels && len < sizeof(g_csvRowBuf)-1; ++ch){
@@ -5889,12 +6065,15 @@ void handleExportCsv(){
       }
       if (wantFULL && len < sizeof(g_csvRowBuf) - 1){
         for (uint8_t ch=0; ch<channels && len < sizeof(g_csvRowBuf)-1; ++ch){
-          float ma = (sh[ch]>0.1f)? (mv[ch]/sh[ch]) : 0.0f;
+          float ma = (h.capture.sh[ch]>0.1f)? (mv[ch]/h.capture.sh[ch]) : NAN;
           float pct = ((ma-4.0f)/16.0f)*100.0f; if(pct<0)pct=0; if(pct>100)pct=100;
-          float mm = (pct/100.0f)*fs[ch] + off[ch];
+          float mm = fr.outOfRange & (1U<<ch) ? NAN : (pct/100.0f)*h.capture.fs[ch] + h.capture.off[ch];
           wrote = snprintf(g_csvRowBuf + len, sizeof(g_csvRowBuf) - len, ",%.3f,%.2f", (double)ma, (double)mm);
           if (wrote < 0) wrote = 0; len += (size_t)wrote; if (len >= sizeof(g_csvRowBuf)) len = sizeof(g_csvRowBuf)-1;
         }
+      }
+      if (ver == 3 && len < sizeof(g_csvRowBuf) - 8) {
+        len += snprintf(g_csvRowBuf + len, sizeof(g_csvRowBuf) - len, ",%u,%u", fr.converted, fr.outOfRange);
       }
       if (len > sizeof(g_csvRowBuf) - 2) { len = sizeof(g_csvRowBuf) - 2; }
       g_csvRowBuf[len++] = '\n';
@@ -6367,6 +6546,7 @@ void setup() {
 
   deselectAll();
   deriveEthMacFromEfuse();
+  snprintf(deviceSerial, sizeof(deviceSerial), "%012llX", (unsigned long long)ESP.getEfuseMac());
   loadCfg();
   ensureSecurityDefaults();
   g_lastRemoteCmdId = cfg.lastCommandId;
@@ -6418,6 +6598,8 @@ void setup() {
   setupTime();
   recordRestartAtBoot();
   restorePendingAutoCycleState();
+  if (g_measAutoRestartPending || hasPendingSessionUpload()) cfg.continuous = false;
+  restoreLiveQueue();
 
   adsPrefsReady = adsPrefs.begin(ADS_PREF_NS, false);  // 1) open NVS
   adsConfigLoad();                     // 2) pull config from NVS into globals
@@ -6432,6 +6614,15 @@ void setup() {
     Serial.println("[WEB] commissioning mode disabled; AP portal not started");
   }
 
+  // A nearly full SD card can pass a small self-test but fail on real
+  // batches. After a storage recovery reboot require a deliberate restart.
+  if (cfg.continuous && cfg.resume && hadStorageRecoveryMarker) {
+    saveResumeIntent(false);
+    emitSerialAndRamOnly("[AM1] standby after storage fault, check card and press Start");
+  } else if (cfg.continuous && cfg.resume && storageCanUseSd()) {
+    String error;
+    if (!startMeasurementCore(-1, error)) logLine("[AM1] automatic resume failed: " + error);
+  }
   // LEDs
   updateStatusLeds();
 }
@@ -6466,7 +6657,12 @@ void loop() {
   noteRuntimeStage("loop_policy");
   measurementNetworkPolicyTick();
   noteRuntimeStage("loop_measio");
-  measurementFlushPendingBufferIfAny();
+  if (cfg.continuous) {
+    refreshLiveStatus();
+    if (liveFailed && !storageIsFaulted()) handlePersistentStorageFault(g_measFile, "am1_writer_failure");
+  } else {
+    measurementFlushPendingBufferIfAny();
+  }
   const bool portalInteractive = localPortalInteractiveActive();
   if (portalInteractive && cfg.commissioningMode) {
     serviceLocalPortal();
@@ -6531,6 +6727,7 @@ void loop() {
   if (!portalInteractive) {
     noteRuntimeStage("loop_remote");
     remotePollTick();
+    liveQueueTick();
   }
 
   if (g_pendingRemoteReboot && millis() >= g_pendingRemoteRebootAtMs) {

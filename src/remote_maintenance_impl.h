@@ -1,6 +1,6 @@
 // Included after the existing HTTPS helpers. Maintenance runs only in standby.
 static bool remoteMaintenanceAllowed() {
-  return logic::maintenance::allowed(g_measActive, g_measTask != nullptr,
+  return logic::maintenance::allowed(g_measActive, liveWriting || g_measTask != nullptr,
     g_measAutoRestartPending, g_measAutoRestartWaitingUpload, otaInProgress,
     g_pendingRemoteReboot);
 }

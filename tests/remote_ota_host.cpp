@@ -45,7 +45,7 @@ constexpr int MAX_LOG_FILES = 5;
 constexpr size_t MAX_LOG_SIZE = 512*1024;
 struct { bool cloudEnabled=true; String apiKey="key", serverUrl="https://dashboard.albasqueeze.com"; } cfg;
 bool g_measActive=false, g_measAutoRestartPending=false, g_measAutoRestartWaitingUpload=false;
-bool otaInProgress=false, g_pendingRemoteReboot=false;
+bool otaInProgress=false, g_pendingRemoteReboot=false, liveWriting=false;
 void* g_measTask=nullptr;
 unsigned g_bootCount=1;
 String g_restartHistory="[]";
