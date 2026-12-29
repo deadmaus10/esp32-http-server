@@ -1,145 +1,236 @@
 #!/usr/bin/env python3
-"""Read ESP32 AM01 v1/v2/v3 captures using bounded memory and Python 3.10+."""
+"""Offline utilities for ESP32 measurement capture files.
+
+This script can inspect and convert `.am1` capture files produced by the
+firmware. It understands the packed binary header and frame layout and uses
+NumPy for efficient decoding.
+
+Usage examples:
+    python3 scripts/am1tool.py info path/to/file.am1
+    python3 scripts/am1tool.py csv path/to/file.am1 --cols full --output file.csv
+"""
+from __future__ import annotations
 
 import argparse
-import csv
-import datetime
-import math
+import datetime as _dt
 import os
-import struct
 import sys
-from contextlib import nullcontext
+from typing import Iterable, List, Tuple
 
-BASE = struct.Struct("<4sHHII")
-EXT = struct.Struct("<4BIIfI32s16s32s32sHH")
-LSB_1015 = (3, 2, 1, 0.5, 0.25, 0.125)
+import numpy as np
 
+HEADER_DTYPE = np.dtype(
+    [
+        ("magic", "S4"),
+        ("ver", "<u2"),
+        ("reserved", "<u2"),
+        ("start_epoch", "<u4"),
+        ("time_scale_us", "<u4"),
+        ("sps0", "<u2"),
+        ("sps1", "<u2"),
+        ("gain0_code", "u1"),
+        ("gain1_code", "u1"),
+        ("sh0", "<f4"),
+        ("sh1", "<f4"),
+        ("fs0", "<f4"),
+        ("fs1", "<f4"),
+        ("off0", "<f4"),
+        ("off1", "<f4"),
+    ],
+    align=False,
+)
 
-def label(field):
-    return field.split(b"\0", 1)[0].decode("ascii")
+FRAME_DTYPE = np.dtype(
+    [
+        ("t_10us", "<u4"),
+        ("raw0", "<i2"),
+        ("raw1", "<i2"),
+    ],
+    align=False,
+)
+
+HEADER_SIZE = HEADER_DTYPE.itemsize
+FRAME_SIZE = FRAME_DTYPE.itemsize
+
+GAIN_TABLE = {
+    0: ("2/3x", 0.1875),
+    1: ("1x", 0.1250),
+    2: ("2x", 0.0625),
+    3: ("4x", 0.03125),
+    4: ("8x", 0.015625),
+    5: ("16x", 0.0078125),
+}
 
 
 class Am1File:
-    def __init__(self, path, adc=None):
+    """Helper to expose header fields and NumPy views of AM01 captures."""
+
+    def __init__(self, path: str):
         self.path = path
-        with open(path, "rb") as src:
-            magic, version, reserved, epoch, ticks = BASE.unpack(src.read(BASE.size))
-            if magic != b"AM01" or version not in (1, 2, 3) or ticks == 0:
-                raise ValueError("invalid AM01 version, magic or timing")
-            self.version = version
-            self.time_unit = ticks / 1e6
-            self.epoch = epoch
-            n = self.channels = 2 if version == 1 else 4
-            cal = struct.Struct(f"<{n}H{n}B{n}f{n}f{n}f")
-            values = cal.unpack(src.read(cal.size))
-            self.sps, self.gain, self.shunt, self.scale, self.offset = (
-                values[i:i+n] for i in range(0, 5*n, n)
-            )
-            self.frame = struct.Struct(f"<I{n}h" + ("BB" if version == 3 else ""))
-            self.active = (1 << n) - 1
-            if version == 3:
-                (channels, model, self.active, flags, self.part, self.calibration,
-                 self.hz, fraction, serial, board, build, run, frame_size,
-                 _) = EXT.unpack(src.read(EXT.size))
-                if (reserved != src.tell() or channels != 4 or model not in (1, 2)
-                        or frame_size != self.frame.size or not 1 <= self.active <= 15
-                        or fraction >= 1000000 or bool(flags & 1) != bool(epoch)
-                        or (not epoch and fraction) or ticks != 10):
-                    raise ValueError("invalid AM01 v3 metadata")
-                self.epoch += fraction / 1e6
-                self.serial, self.board, self.build, self.run = map(label, (serial, board, build, run))
-                self.adc = "ADS1015" if model == 1 else "ADS1115"
-                if adc and adc != self.adc:
-                    raise ValueError("ADC override conflicts with v3 metadata")
-            else:
-                self.adc = adc or ("ADS1115" if version == 1 else "ADS1015")
-            self.start = src.tell()
-            self.count, tail = divmod(os.fstat(src.fileno()).st_size - self.start, self.frame.size)
-            if tail:
-                raise ValueError(f"truncated last frame ({tail} bytes)")
-            if any(g >= len(LSB_1015) for g in self.gain):
-                raise ValueError("invalid ADC gain")
-            self.lsb = [LSB_1015[g] / (16 if self.adc == "ADS1115" else 1) for g in self.gain]
+        raw = np.memmap(path, dtype=np.uint8, mode="r")
+        if raw.size < HEADER_SIZE:
+            raise ValueError("file too small to contain header")
+        header_buf = raw[:HEADER_SIZE].tobytes()
+        self.header = np.frombuffer(header_buf, dtype=HEADER_DTYPE, count=1)[0]
+        if self.header["magic"] != b"AM01":
+            raise ValueError("unexpected magic bytes; not an AM01 capture")
+        if self.header["ver"] != 1:
+            raise ValueError(f"unsupported header version: {self.header['ver']}")
 
-    def rows(self):
-        with open(self.path, "rb") as src:
-            src.seek(self.start)
-            for _ in range(self.count):
-                fields = self.frame.unpack(src.read(self.frame.size))
-                valid, fault = fields[-2:] if self.version == 3 else (self.active, 0)
-                yield fields[0] * self.time_unit, fields[1:self.channels+1], valid, fault
+        payload = raw[HEADER_SIZE:]
+        if payload.size % FRAME_SIZE:
+            raise ValueError("payload size is not a multiple of frame size")
+        self.frames = payload.view(FRAME_DTYPE)
 
-    def info(self):
-        print(f"AM01 v{self.version}, {self.channels} channels, {self.count} frames")
-        note = " (legacy assumption or override)" if self.version < 3 else ""
-        print(f"ADC: {self.adc}{note}")
-        start = datetime.datetime.fromtimestamp(self.epoch, datetime.timezone.utc) if self.epoch else "unsynced"
-        print(f"Header UTC: {start}")
-        if self.version == 3:
-            print(f"Device: {self.serial} / {self.board} / {self.build}")
-            print(f"Run: {self.run} part {self.part}, calibration {self.calibration}, previous Hz {self.hz:.2f}")
-        first = last = None
-        invalid = 0
-        for t, _, converted, fault in self.rows():
-            if first is None:
-                first = t
-            last = t
-            invalid += (converted & ~fault & self.active) != self.active
-        if self.version == 3:
-            print(f"Frames with invalid active channels: {invalid}")
-        if first is not None and last > first:
-            print(f"Part duration: {last-first:.6f} s, frame rate: {(self.count-1)/(last-first):.3f} Hz")
-        for i in range(self.channels):
-            print(f"CH{i+1} {self.sps[i]} SPS target, {self.lsb[i]:g} mV/count, "
-                  f"{self.shunt[i]:g} ohm, {self.scale[i]:g} mm, offset {self.offset[i]:g} mm")
+    @property
+    def sample_count(self) -> int:
+        return int(self.frames.shape[0])
 
-    def export(self, out, cols):
-        writer = csv.writer(out, lineterminator="\n")
-        channels = range(self.channels)
-        names = ["raw"] + (["mv"] if cols != "raw" else []) + (["ma", "mm"] if cols == "full" else [])
-        masks = ["converted_mask", "range_mask"] if self.version == 3 else []
-        writer.writerow(["time_s"] + [f"{name}{i}" for name in names for i in channels] + masks)
-        for t, raw, converted, fault in self.rows():
-            row = [f"{t:.6f}", *raw]
-            if cols != "raw":
-                mv = [raw[i] * self.lsb[i] if converted & self.active & 1 << i else math.nan for i in channels]
-                row.extend(f"{v:.3f}" for v in mv)
-                if cols == "full":
-                    ma = [mv[i] / self.shunt[i] if self.shunt[i] > 0.1 else math.nan for i in channels]
-                    row.extend(f"{v:.3f}" for v in ma)
-                    for i in channels:
-                        mm = math.nan
-                        if math.isfinite(ma[i]) and not (fault & 1 << i):
-                            mm = min(1, max(0, (ma[i]-4)/16)) * self.scale[i] + self.offset[i]
-                        row.append(f"{mm:.2f}")
-            if masks:
-                row.extend([converted, fault])
-            writer.writerow(row)
+    @property
+    def duration_seconds(self) -> float:
+        if self.sample_count == 0:
+            return 0.0
+        t_last = float(self.frames["t_10us"][-1])
+        return t_last * (self.header["time_scale_us"] / 1_000_000.0)
+
+    def gain_info(self, channel: int) -> Tuple[str, float]:
+        code = int(self.header[f"gain{channel}_code"])
+        return GAIN_TABLE.get(code, (f"unknown({code})", np.nan))
+
+    def lsb_mv(self, channel: int) -> float:
+        return self.gain_info(channel)[1]
+
+    def shunt_ohms(self, channel: int) -> float:
+        return float(self.header[f"sh{channel}"])
+
+    def fullscale_mm(self, channel: int) -> float:
+        return float(self.header[f"fs{channel}"])
+
+    def offset_mm(self, channel: int) -> float:
+        return float(self.header[f"off{channel}"])
+
+    def start_datetime(self) -> _dt.datetime:
+        return _dt.datetime.utcfromtimestamp(int(self.header["start_epoch"]))
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="command", required=True)
-    for command in ("info", "csv"):
-        cmd = sub.add_parser(command)
-        cmd.add_argument("path")
-        cmd.add_argument("--adc", choices=("ADS1015", "ADS1115"), help="Override legacy ADC assumption")
-        if command == "csv":
-            cmd.add_argument("--cols", choices=("full", "rawmv", "raw"), default="full")
-            cmd.add_argument("-o", "--output", default="-")
-    args = parser.parse_args()
+def cmd_info(am1: Am1File) -> None:
+    hdr = am1.header
+    dt = am1.start_datetime()
+    duration = am1.duration_seconds
+    count = am1.sample_count
+    filesize = os.path.getsize(am1.path)
+
+    print(f"File:       {am1.path}")
+    print(f"Size:       {filesize} bytes")
+    print(f"Samples:    {count}")
+    print(f"Duration:   {duration:.3f} s")
+    if duration > 0 and count > 1:
+        rate = (count - 1) / duration
+        print(f"Pair rate:  {rate:.2f} Hz (approx)")
+    else:
+        print("Pair rate:  n/a")
+    print(f"Start UTC:  {dt.isoformat()} (epoch {int(hdr['start_epoch'])})")
+    print(f"Time unit:  {int(hdr['time_scale_us'])} µs per tick")
+
+    for ch in (0, 1):
+        gain_label, lsb = am1.gain_info(ch)
+        print(f"\nChannel {ch}:")
+        print(f"  SPS target: {int(hdr[f'sps{ch}'])}")
+        print(f"  Gain:       code {int(hdr[f'gain{ch}_code'])} ({gain_label}, {lsb:.6f} mV/LSB)")
+        print(f"  Shunt:      {am1.shunt_ohms(ch):.3f} Ω")
+        print(f"  Full scale: {am1.fullscale_mm(ch):.3f} mm")
+        print(f"  Offset:     {am1.offset_mm(ch):.3f} mm")
+
+
+def compute_columns(am1: Am1File, cols: str) -> Tuple[np.ndarray, List[str], List[str]]:
+    frames = am1.frames
+    hdr = am1.header
+    if frames.size == 0:
+        return np.empty((0, 3)), ["time_s", "raw0", "raw1"], ["%.6f", "%d", "%d"]
+
+    time_scale = hdr["time_scale_us"] / 1_000_000.0
+    times = frames["t_10us"].astype(np.float64) * time_scale
+    raw0 = frames["raw0"].astype(np.int32)
+    raw1 = frames["raw1"].astype(np.int32)
+
+    columns: List[np.ndarray] = [times, raw0, raw1]
+    headers = ["time_s", "raw0", "raw1"]
+    formats = ["%.6f", "%d", "%d"]
+
+    if cols in {"rawmv", "full"}:
+        mv0 = raw0.astype(np.float64) * am1.lsb_mv(0)
+        mv1 = raw1.astype(np.float64) * am1.lsb_mv(1)
+        columns.extend([mv0, mv1])
+        headers.extend(["mv0", "mv1"])
+        formats.extend(["%.3f", "%.3f"])
+    else:
+        mv0 = mv1 = None  # for type checking
+
+    if cols == "full":
+        sh0 = am1.shunt_ohms(0)
+        sh1 = am1.shunt_ohms(1)
+        mv0 = columns[3] if mv0 is None else mv0
+        mv1 = columns[4] if mv1 is None else mv1
+        ma0 = np.where(sh0 > 0.1, mv0 / sh0, 0.0)
+        ma1 = np.where(sh1 > 0.1, mv1 / sh1, 0.0)
+        pct0 = np.clip((ma0 - 4.0) / 16.0 * 100.0, 0.0, 100.0)
+        pct1 = np.clip((ma1 - 4.0) / 16.0 * 100.0, 0.0, 100.0)
+        mm0 = pct0 / 100.0 * am1.fullscale_mm(0) + am1.offset_mm(0)
+        mm1 = pct1 / 100.0 * am1.fullscale_mm(1) + am1.offset_mm(1)
+        columns.extend([ma0, ma1, mm0, mm1])
+        headers.extend(["ma0", "ma1", "mm0", "mm1"])
+        formats.extend(["%.3f", "%.3f", "%.2f", "%.2f"])
+
+    stacked = np.column_stack(columns) if columns else np.empty((0, 0))
+    return stacked, headers, formats
+
+
+def cmd_csv(am1: Am1File, out_path: str, cols: str) -> None:
+    data, headers, formats = compute_columns(am1, cols)
+    out_stream = sys.stdout if out_path == "-" else open(out_path, "w", encoding="utf-8")
     try:
-        capture = Am1File(args.path, args.adc)
-        if args.command == "info":
-            capture.info()
-        else:
-            if args.output != "-" and os.path.exists(args.output) and os.path.samefile(args.path, args.output):
-                raise ValueError("CSV would replace input capture")
-            with (nullcontext(sys.stdout) if args.output == "-" else open(args.output, "w", newline="")) as out:
-                capture.export(out, args.cols)
-    except (OSError, ValueError, struct.error) as exc:
-        parser.error(str(exc))
+        header_line = ",".join(headers)
+        np.savetxt(out_stream, data, fmt=formats, delimiter=",", header=header_line, comments="")
+    finally:
+        if out_stream is not sys.stdout:
+            out_stream.close()
+
+
+def parse_args(argv: Iterable[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Inspect or convert AM01 measurement captures.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_info = sub.add_parser("info", help="Print header and timing details")
+    p_info.add_argument("path", help="Path to .am1 capture")
+
+    p_csv = sub.add_parser("csv", help="Convert capture to CSV")
+    p_csv.add_argument("path", help="Path to .am1 capture")
+    p_csv.add_argument("--cols", choices=["full", "rawmv", "raw"], default="full", help="Column set to export")
+    p_csv.add_argument("--output", "-o", default="-", help="Output CSV path (default: stdout)")
+
+    return parser.parse_args(argv)
+
+
+def main(argv: Iterable[str] | None = None) -> int:
+    args = parse_args(argv or sys.argv[1:])
+    try:
+        am1 = Am1File(args.path)
+    except Exception as exc:  # noqa: BLE001
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.command == "info":
+        cmd_info(am1)
+    elif args.command == "csv":
+        try:
+            cmd_csv(am1, args.output, args.cols)
+        except Exception as exc:  # noqa: BLE001
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+    else:  # pragma: no cover - argparse enforces choices
+        raise AssertionError(f"unknown command {args.command}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

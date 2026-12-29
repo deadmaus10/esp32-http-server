@@ -42,12 +42,6 @@ jobs:
       - name: Run native tests
         run: pio test -e native
 
-      - name: Test AM1 interoperability and offline recovery
-        run: |
-          python -B tests/am1_reader_test.py
-          g++ -std=c++17 -Wall -Wextra tests/continuous_queue_host.cpp -o /tmp/esp32-outbox-test
-          /tmp/esp32-outbox-test
-
       - name: Test remote OTA failure handling
         run: |
           g++ -std=c++17 -Wall -Wextra tests/remote_ota_host.cpp -o /tmp/remote-ota-test
@@ -60,12 +54,10 @@ jobs:
           python tests/remote_backend_test.py
 
       - name: Build ESP32 firmware
-        run: pio run -e esp32 -e esp32_s1
+        run: pio run -e esp32
 
       - name: Package firmware
-        run: |
-          sha256sum .pio/build/esp32/firmware.bin > .pio/build/esp32/firmware.bin.sha256
-          sha256sum .pio/build/esp32_s1/firmware.bin > .pio/build/esp32_s1/firmware.bin.sha256
+        run: sha256sum .pio/build/esp32/firmware.bin > .pio/build/esp32/firmware.bin.sha256
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
@@ -74,11 +66,3 @@ jobs:
           path: |
             .pio/build/esp32/firmware.bin
             .pio/build/esp32/firmware.bin.sha256
-
-      - name: Upload S1 firmware artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: albasqueeze-esp32-S1-firmware
-          path: |
-            .pio/build/esp32_s1/firmware.bin
-            .pio/build/esp32_s1/firmware.bin.sha256

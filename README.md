@@ -1,17 +1,16 @@
-# AlbaSqueeze ESP32 firmware
+# ESP32 HTTP Server Example
 
-This PlatformIO project records four ADS1015 channels on SD, provides a local commissioning portal and uses the existing W5500 HTTPS service.
+ESP32 web server example: control 2 LEDs from a web page hosted on the ESP32.
+
+Use [Wokwi for Visual Studio Code](https://marketplace.visualstudio.com/items?itemName=wokwi.wokwi-vscode) to simulate this project.
 
 ## Building
 
-Use the image matching the PCB. The default `esp32` image keeps the Rev B pin map. The S1 image moves RUN and NET to GPIO32 and GPIO33. Both start with legacy AM1 v2 sessions unless the operator opts into continuous recording.
+This is a [PlatformIO](https://platformio.org) project. To build it, [install PlatformIO](https://docs.platformio.org/en/latest/core/installation/index.html), and then run the following command:
 
-```sh
-pio run -e esp32
-pio run -e esp32_s1
 ```
-
-See [continuous recording](docs/continuous-recording.md) for commissioning, AM1 v3, offline recovery, rollback and board checks.
+pio run
+```
 
 ## Hardware-Free Tests
 
@@ -23,14 +22,9 @@ Run the host-side tests with:
 
 ```
 pio test -e native
-python3 -B tests/am1_reader_test.py
-c++ -std=c++17 -Wall -Wextra tests/continuous_queue_host.cpp -o /tmp/esp32-outbox-test
-/tmp/esp32-outbox-test
-c++ -std=c++17 -Wall -Wextra tests/remote_ota_host.cpp -o /tmp/esp32-ota-test
-/tmp/esp32-ota-test
 ```
 
-The host-side tests and both ESP32 builds run automatically in
+The same host-side tests and the ESP32 firmware build also run automatically in
 GitHub Actions on every push and pull request.
 
 The native suite currently covers:
@@ -42,6 +36,12 @@ The native suite currently covers:
 - remote-control cooldown and poll backoff logic
 - AM1 header and frame layout regression checks
 
+You can still verify that the full firmware builds for the target device with:
+
+```
+pio run -e esp32
+```
+
 ## Simulating
 
 To simulate this project, install [Wokwi for VS Code](https://marketplace.visualstudio.com/items?itemName=wokwi.wokwi-vscode). Open the project directory in Visual Studio Code, press **F1** and select "Wokwi: Start Simulator".
@@ -51,10 +51,12 @@ Once the simulation is running, open http://localhost:8180 in your web browser t
 ## Measurement exports
 
 The firmware stores measurement sessions as binary `.am1` files (header plus
-packed samples). The command-line tool uses the Python 3.10+ standard library.
-It assumes ADS1115 for v1 and ADS1015 for v2. Use `--adc ADS1015` or
-`--adc ADS1115` for older files with a known different ADC. The v3 header
-identifies the converter and rejects conflicting overrides.
+packed samples). To inspect or convert captures on your workstation, install
+the Python tooling requirements and use the helper script in `scripts/`:
+
+```
+python3 -m pip install numpy
+```
 
 ### Inspect a capture
 
@@ -71,7 +73,8 @@ gains, engineering scaling, etc.) along with sample counts and timing stats.
 python3 scripts/am1tool.py csv /path/to/sess_2024-05-18_09-55-12.am1 --cols full --output sess.csv
 ```
 
-Use `--cols raw`, `--cols rawmv`, or `--cols full` (default). The CLI groups columns by unit, while the device pairs mA and mm by channel. If you omit `--output` the
+Use `--cols raw`, `--cols rawmv`, or `--cols full` (default) to match the CSV
+column sets exposed by `/export_csv` on the device. If you omit `--output` the
 tool streams CSV rows to standard output, which allows piping into other tools
 for offline analysis.
 
